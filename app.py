@@ -137,7 +137,7 @@ def ajouter_protections_http(response):
         if token:
             html = response.get_data(as_text=True)
             champ = '<input type="hidden" name="csrf_token" value="' + token + '">'
-            html = re.sub(r'(<form\\b[^>]*>)', lambda m: m.group(1) + champ, html, flags=re.IGNORECASE)
+            html = re.sub(r'(<form\b[^>]*>)', lambda m: m.group(1) + champ, html, flags=re.IGNORECASE)
             meta = '<meta name="csrf-token" content="' + token + '">'
             script = """<script>
             (function () {
@@ -157,7 +157,7 @@ def ajouter_protections_http(response):
               };
             })();
             </script>"""
-            html = re.sub(r'(<head\\b[^>]*>)', lambda m: m.group(1) + meta + script, html, count=1, flags=re.IGNORECASE)
+            html = re.sub(r'(<head\b[^>]*>)', lambda m: m.group(1) + meta + script, html, count=1, flags=re.IGNORECASE)
             response.set_data(html)
     return response
 
