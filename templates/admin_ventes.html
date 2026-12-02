@@ -30,8 +30,10 @@
                 </div>
                 <div class="item-carte-actions">
                     {% if v.statut == 'payee' and v.facture_id is none %}
-                        <a href="/admin/ventes/rejeter/{{ v.id }}" class="btn-sm danger"
-                           onclick="return confirm('Rejeter définitivement cette vente ?')">Rejeter</a>
+                        <form method="POST" action="/admin/ventes/rejeter/{{ v.id }}" style="display:inline;"
+                              onsubmit="return confirm('Rejeter définitivement cette vente ?')">
+                            <button type="submit" class="btn-sm danger">Rejeter</button>
+                        </form>
                     {% elif v.statut == 'annulee' %}
                         <span style="font-size:11px; color:var(--encre-douce);">Rejetée</span>
                     {% else %}

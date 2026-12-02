@@ -13,6 +13,7 @@ import io
 import base64
 import secrets
 import re
+import hmac
 from datetime import datetime, timedelta
 from flask_mail import Mail, Message
 from flask_socketio import SocketIO, emit, join_room
@@ -92,7 +93,73 @@ def verifier_ifu_dgi(ifu):
 
 
 app = Flask(__name__)
-app.secret_key = os.environ.get('SECRET_KEY', 'cle_locale_dev_a_changer')
+IS_PRODUCTION = bool(os.environ.get('RENDER')) or os.environ.get('FLASK_ENV') == 'production'
+SECRET_KEY = os.environ.get('SECRET_KEY')
+if IS_PRODUCTION and not SECRET_KEY:
+    raise RuntimeError("SECRET_KEY doit être définie dans l'environnement de production.")
+app.secret_key = SECRET_KEY or secrets.token_hex(32)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SECURE=IS_PRODUCTION,
+    SESSION_COOKIE_SAMESITE='Lax',
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+)
+
+@app.before_request
+def proteger_requetes_csrf():
+    if request.method == 'GET' and '_csrf_token' not in session:
+        session['_csrf_token'] = secrets.token_urlsafe(32)
+    if request.method in ('POST', 'PUT', 'PATCH', 'DELETE'):
+        fourni = request.form.get('csrf_token') or request.headers.get('X-CSRFToken', '')
+        attendu = session.get('_csrf_token', '')
+        # Les tâches externes utilisent un secret transmis dans un en-tête, jamais dans l'URL.
+        if request.path == '/admin/sauvegarde/declencher':
+            secret_externe = request.headers.get('X-Backup-Secret', '')
+            if BACKUP_SECRET and secret_externe and hmac.compare_digest(secret_externe, BACKUP_SECRET):
+                return None
+        if request.path == '/bootstrap-super-admin':
+            secret_amorcage = request.headers.get('X-Bootstrap-Secret', '')
+            if BOOTSTRAP_SECRET and secret_amorcage and hmac.compare_digest(secret_amorcage, BOOTSTRAP_SECRET):
+                return None
+        if not attendu or not fourni or not hmac.compare_digest(attendu, fourni):
+            return "Jeton CSRF absent ou invalide.", 400
+
+@app.after_request
+def ajouter_protections_http(response):
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('X-Frame-Options', 'DENY')
+    response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
+    response.headers.setdefault('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
+    if IS_PRODUCTION:
+        response.headers.setdefault('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
+    if response.mimetype == 'text/html':
+        token = session.get('_csrf_token')
+        if token:
+            html = response.get_data(as_text=True)
+            champ = '<input type="hidden" name="csrf_token" value="' + token + '">'
+            html = re.sub(r'(<form\b[^>]*>)', lambda m: m.group(1) + champ, html, flags=re.IGNORECASE)
+            meta = '<meta name="csrf-token" content="' + token + '">'
+            script = """<script>
+            (function () {
+              const originalFetch = window.fetch.bind(window);
+              window.fetch = function (input, init) {
+                init = init || {};
+                const method = (init.method || 'GET').toUpperCase();
+                if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+                  const target = new URL(typeof input === 'string' ? input : input.url, window.location.href);
+                  if (target.origin === window.location.origin) {
+                    const headers = new Headers(init.headers || {});
+                    headers.set('X-CSRFToken', document.querySelector('meta[name="csrf-token"]').content);
+                    init = Object.assign({}, init, {headers: headers});
+                  }
+                }
+                return originalFetch(input, init);
+              };
+            })();
+            </script>"""
+            html = re.sub(r'(<head\b[^>]*>)', lambda m: m.group(1) + meta + script, html, count=1, flags=re.IGNORECASE)
+            response.set_data(html)
+    return response
 
 # Configuration Flask-Mail (Gmail)
 app.config['MAIL_SERVER'] = 'smtp.gmail.com'
@@ -100,11 +167,12 @@ app.config['MAIL_PORT'] = 587
 app.config['MAIL_USE_TLS'] = True
 app.config['MAIL_TIMEOUT'] = 15
 app.config['MAIL_USERNAME'] = os.environ.get('MAIL_USERNAME', 'virgilezossou@gmail.com')
-app.config['MAIL_PASSWORD'] = os.environ.get('MAIL_PASSWORD', 'trjtcytggncuqkh')
+app.config['MAIL_PASSWORD'] = os.environ.get('MAIL_PASSWORD')
 app.config['MAIL_DEFAULT_SENDER'] = ('GestPME', os.environ.get('MAIL_USERNAME', 'virgilezossou@gmail.com'))
 
 mail = Mail(app)
-socketio = SocketIO(app, async_mode='threading', cors_allowed_origins='*')
+SOCKETIO_ALLOWED_ORIGINS = [origin.strip() for origin in os.environ.get('SOCKETIO_ALLOWED_ORIGINS', 'https://gestpme.onrender.com').split(',') if origin.strip()]
+socketio = SocketIO(app, async_mode='threading', cors_allowed_origins=SOCKETIO_ALLOWED_ORIGINS)
 
 # ===========================================================
 # ENVOI D'EMAILS VIA BREVO (API HTTP — contourne le blocage SMTP de Render)
@@ -158,7 +226,7 @@ def envoyer_email_brevo(destinataire, sujet, contenu_html, contenu_texte=None, p
         return reponse.status in (200, 201)
 
 # Code secret pour l'inscription des admins PME
-ADMIN_CODE_SECRET = os.environ.get('ADMIN_CODE_SECRET', 'GESTPME-ADMIN-2026')
+ADMIN_CODE_SECRET = os.environ.get('ADMIN_CODE_SECRET')
 
 # Configuration KKiaPay
 KKIAPAY_PUBLIC_KEY = os.environ.get('KKIAPAY_PUBLIC_KEY', '2c67f0b0a5e111f186326d7e08920f27')
@@ -199,7 +267,7 @@ def get_connexion():
 # SAUVEGARDE AUTOMATIQUE DE LA BASE DE DONNÉES
 # ===========================================================
 
-BACKUP_SECRET = os.environ.get('BACKUP_SECRET', 'change-moi-en-production')
+BACKUP_SECRET = os.environ.get('BACKUP_SECRET')
 
 TABLES_A_SAUVEGARDER = [
     'pme', 'utilisateurs', 'produits', 'ventes', 'lignes_vente',
@@ -302,8 +370,8 @@ def envoyer_sauvegarde_par_email():
     return nb_lignes, len(dump_compresse)
 
 
-@app.route('/admin/sauvegarde/declencher/<secret>')
-def declencher_sauvegarde(secret):
+@app.route('/admin/sauvegarde/declencher', methods=['POST'])
+def declencher_sauvegarde():
     """
     Route de déclenchement manuel ou via un service de ping externe (cron-job.org).
     Protégée par un secret dans l'URL — pas d'authentification par session nécessaire
@@ -312,7 +380,10 @@ def declencher_sauvegarde(secret):
     La génération + l'envoi se font dans un thread séparé pour que la requête HTTP
     réponde immédiatement, sans bloquer le worker Gunicorn (évite les WORKER TIMEOUT).
     """
-    if secret != BACKUP_SECRET:
+    est_super_admin = session.get('role') == 'super_admin'
+    secret_externe = request.headers.get('X-Backup-Secret', '')
+    secret_valide = bool(BACKUP_SECRET and secret_externe and hmac.compare_digest(secret_externe, BACKUP_SECRET))
+    if not est_super_admin and not secret_valide:
         return "Accès refusé.", 403
 
     import threading
@@ -449,11 +520,11 @@ def confidentialite():
 # ===========================================================
 
 SUPER_ADMIN_EMAIL = os.environ.get('SUPER_ADMIN_EMAIL', 'virgilezossou@gmail.com')
-BOOTSTRAP_SECRET = os.environ.get('BOOTSTRAP_SECRET', 'change-moi-en-production')
+BOOTSTRAP_SECRET = os.environ.get('BOOTSTRAP_SECRET')
 
 
-@app.route('/bootstrap-super-admin/<secret>')
-def bootstrap_super_admin(secret):
+@app.route('/bootstrap-super-admin', methods=['POST'])
+def bootstrap_super_admin():
     """
     Route à usage unique permettant au fondateur (et lui seul) de
     créer ou récupérer le rôle super_admin, sans manipulation SQL manuelle.
@@ -463,7 +534,8 @@ def bootstrap_super_admin(secret):
     - Ne fonctionne QUE pour l'email du fondateur (SUPER_ADMIN_EMAIL)
     - Se désactive automatiquement dès qu'un super_admin existe déjà en base
     """
-    if secret != BOOTSTRAP_SECRET:
+    secret_fourni = request.headers.get('X-Bootstrap-Secret', '')
+    if not BOOTSTRAP_SECRET or not secret_fourni or not hmac.compare_digest(secret_fourni, BOOTSTRAP_SECRET):
         return "Accès refusé.", 403
 
     connexion = get_connexion()
@@ -620,7 +692,7 @@ def inscription_admin():
         mot_de_passe = request.form['mot_de_passe']
 
         # Vérification du code secret
-        if code_saisi != ADMIN_CODE_SECRET:
+        if not ADMIN_CODE_SECRET or not hmac.compare_digest(code_saisi, ADMIN_CODE_SECRET):
             return render_template('inscription_admin.html',
                                    erreur="Code d'accès incorrect.",
                                    pme_liste=pme_liste)
@@ -2320,7 +2392,7 @@ def admin_ventes():
     return render_template('admin_ventes.html', ventes=ventes)
 
 
-@app.route('/admin/ventes/rejeter/<int:vente_id>')
+@app.route('/admin/ventes/rejeter/<int:vente_id>', methods=['POST'])
 @admin_requis
 def admin_rejeter_vente(vente_id):
     connexion = get_connexion()
@@ -2595,7 +2667,6 @@ def super_admin_dashboard():
         top_pme=top_pme,
         labels=labels,
         valeurs=valeurs,
-        backup_secret=BACKUP_SECRET
     )
 
 
