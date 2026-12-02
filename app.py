@@ -92,19 +92,69 @@ def verifier_ifu_dgi(ifu):
 
 
 app = Flask(__name__)
-app.secret_key = os.environ.get('SECRET_KEY', 'cle_locale_dev_a_changer')
+
+# En production, aucun secret de secours ne doit être utilisé.
+_ENV_PRODUCTION = os.environ.get('FLASK_ENV', '').lower() == 'production' or os.environ.get('RENDER', '').lower() == 'true'
+_SECRET_KEY = os.environ.get('SECRET_KEY')
+if _ENV_PRODUCTION and not _SECRET_KEY:
+    raise RuntimeError("SECRET_KEY doit être configurée dans l'environnement de production.")
+app.secret_key = _SECRET_KEY or secrets.token_hex(32)
+
+# Attributs de session renforcés en production.
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SECURE=_ENV_PRODUCTION,
+    SESSION_COOKIE_SAMESITE='Lax',
+    PERMANENT_SESSION_LIFETIME=timedelta(minutes=int(os.environ.get('SESSION_LIFETIME_MINUTES', '60')))
+)
 
 # Configuration Flask-Mail (Gmail)
 app.config['MAIL_SERVER'] = 'smtp.gmail.com'
 app.config['MAIL_PORT'] = 587
 app.config['MAIL_USE_TLS'] = True
 app.config['MAIL_TIMEOUT'] = 15
-app.config['MAIL_USERNAME'] = os.environ.get('MAIL_USERNAME', 'virgilezossou@gmail.com')
-app.config['MAIL_PASSWORD'] = os.environ.get('MAIL_PASSWORD', 'trjtcytggncuqkh')
-app.config['MAIL_DEFAULT_SENDER'] = ('GestPME', os.environ.get('MAIL_USERNAME', 'virgilezossou@gmail.com'))
+app.config['MAIL_USERNAME'] = os.environ.get('MAIL_USERNAME', '')
+app.config['MAIL_PASSWORD'] = os.environ.get('MAIL_PASSWORD', '')
+app.config['MAIL_DEFAULT_SENDER'] = ('GestPME', os.environ.get('MAIL_USERNAME', ''))
 
 mail = Mail(app)
-socketio = SocketIO(app, async_mode='threading', cors_allowed_origins='*')
+
+# Protection CSRF ciblée pour les actions sensibles migrées en POST.
+_CSRF_PROTECTED_ENDPOINTS = {
+    'annuler_vente', 'supprimer_vente', 'supprimer_produit',
+    'reactiver_produit', 'generer_facture', 'marquer_transmise'
+}
+
+@app.context_processor
+def inject_csrf_token():
+    def csrf_token():
+        token = session.get('_csrf_token')
+        if not token:
+            token = secrets.token_urlsafe(32)
+            session['_csrf_token'] = token
+        return token
+    return {'csrf_token': csrf_token}
+
+@app.before_request
+def verifier_csrf_actions_sensibles():
+    if request.endpoint in _CSRF_PROTECTED_ENDPOINTS and request.method in ('POST', 'PUT', 'PATCH', 'DELETE'):
+        token_session = session.get('_csrf_token', '')
+        token_formulaire = request.form.get('_csrf_token', '')
+        if not token_session or not token_formulaire or not secrets.compare_digest(token_session, token_formulaire):
+            return "Requête refusée : jeton CSRF invalide ou manquant.", 400
+
+
+# Origines Socket.IO explicitement autorisées. En production, APP_URL est requis.
+_origins_env = os.environ.get('CORS_ALLOWED_ORIGINS', '')
+_origins = [origin.strip().rstrip('/') for origin in _origins_env.split(',') if origin.strip()]
+_app_url = os.environ.get('APP_URL', '').strip().rstrip('/')
+if _app_url:
+    _origins.append(_app_url)
+if not _ENV_PRODUCTION:
+    _origins.extend(['http://localhost:5001', 'http://127.0.0.1:5001'])
+if _ENV_PRODUCTION and not _origins:
+    raise RuntimeError("Définir APP_URL ou CORS_ALLOWED_ORIGINS en production.")
+socketio = SocketIO(app, async_mode='threading', cors_allowed_origins=sorted(set(_origins)))
 
 # ===========================================================
 # ENVOI D'EMAILS VIA BREVO (API HTTP — contourne le blocage SMTP de Render)
@@ -199,7 +249,7 @@ def get_connexion():
 # SAUVEGARDE AUTOMATIQUE DE LA BASE DE DONNÉES
 # ===========================================================
 
-BACKUP_SECRET = os.environ.get('BACKUP_SECRET', 'change-moi-en-production')
+BACKUP_SECRET = os.environ.get('BACKUP_SECRET', '')
 
 TABLES_A_SAUVEGARDER = [
     'pme', 'utilisateurs', 'produits', 'ventes', 'lignes_vente',
@@ -312,7 +362,8 @@ def declencher_sauvegarde(secret):
     La génération + l'envoi se font dans un thread séparé pour que la requête HTTP
     réponde immédiatement, sans bloquer le worker Gunicorn (évite les WORKER TIMEOUT).
     """
-    if secret != BACKUP_SECRET:
+    # Un secret absent ne doit jamais autoriser l'accès avec une valeur connue.
+    if not BACKUP_SECRET or not secrets.compare_digest(secret, BACKUP_SECRET):
         return "Accès refusé.", 403
 
     import threading
@@ -1196,7 +1247,7 @@ def mettre_a_jour_vente(vente_id):
         return f"Erreur lors de la modification : {erreur}", 500
 
 
-@app.route('/ventes/annuler/<int:vente_id>')
+@app.route('/ventes/annuler/<int:vente_id>', methods=['POST'])
 @gerant_requis
 def annuler_vente(vente_id):
     connexion = get_connexion()
@@ -1250,7 +1301,7 @@ def annuler_vente(vente_id):
         return f"Erreur lors de l'annulation : {erreur}", 500
 
 
-@app.route('/ventes/supprimer/<int:vente_id>')
+@app.route('/ventes/supprimer/<int:vente_id>', methods=['POST'])
 @gerant_requis
 def supprimer_vente(vente_id):
     connexion = get_connexion()
@@ -1398,7 +1449,7 @@ def mettre_a_jour_produit(produit_id):
     return redirect('/stocks')
 
 
-@app.route('/stocks/supprimer/<int:produit_id>')
+@app.route('/stocks/supprimer/<int:produit_id>', methods=['POST'])
 @gerant_requis
 def supprimer_produit(produit_id):
     connexion = get_connexion()
@@ -1430,7 +1481,7 @@ def supprimer_produit(produit_id):
     return redirect('/stocks')
 
 
-@app.route('/stocks/reactiver/<int:produit_id>')
+@app.route('/stocks/reactiver/<int:produit_id>', methods=['POST'])
 @gerant_requis
 def reactiver_produit(produit_id):
     connexion = get_connexion()
@@ -1552,7 +1603,7 @@ def liste_factures():
     return render_template('liste_factures.html', factures=factures)
 
 
-@app.route('/factures/generer/<int:vente_id>')
+@app.route('/factures/generer/<int:vente_id>', methods=['POST'])
 @gerant_requis
 def generer_facture(vente_id):
     connexion = get_connexion()
@@ -1690,7 +1741,7 @@ def dgi_detail_pme(pme_id):
     return render_template('dgi_detail_pme.html', pme=pme, factures=factures)
 
 
-@app.route('/dgi/marquer_transmise/<int:facture_id>')
+@app.route('/dgi/marquer_transmise/<int:facture_id>', methods=['POST'])
 @dgi_requis
 def marquer_transmise(facture_id):
     connexion = get_connexion()
@@ -2675,7 +2726,7 @@ def abonnement():
         'abonnement.html',
         plans=PLANS,
         abonnement_actuel=abonnement_actuel,
-        fedapay_public_key=FEDAPAY_PUBLIC_KEY
+        kkiapay_public_key=KKIAPAY_PUBLIC_KEY
     )
 
 
@@ -2720,22 +2771,14 @@ def kkiapay_confirmer():
     if not transaction_id or plan not in PLANS:
         return jsonify({'success': False, 'message': 'Données invalides'}), 400
 
-    try:
-        connexion = get_connexion()
-        curseur = connexion.cursor()
-        date_debut = datetime.now()
-        date_fin = date_debut + timedelta(days=30)
-        curseur.execute("""
-            INSERT INTO abonnements (pme_id, plan, montant, statut, transaction_id, date_debut, date_fin)
-            VALUES (%s, %s, %s, 'actif', %s, %s, %s)
-        """, (session['pme_id'], plan, PLANS[plan]['prix'], transaction_id, date_debut, date_fin))
-        connexion.commit()
-        connexion.close()
-        return jsonify({'success': True})
-
-    except Exception as e:
-        return jsonify({'success': False, 'message': str(e)}), 500
+    # IMPORTANT : ne jamais activer un abonnement sur la seule déclaration du navigateur.
+    # L'intégration doit d'abord interroger l'API officielle Kkiapay côté serveur et
+    # contrôler statut, montant, devise, référence et idempotence.
+    return jsonify({
+        'success': False,
+        'message': "La confirmation automatique du paiement est temporairement indisponible."
+    }), 503
 
 
 if __name__ == '__main__':
-    socketio.run(app, debug=True, host='127.0.0.1', port=5001)
+    socketio.run(app, debug=False, host='127.0.0.1', port=5001)
